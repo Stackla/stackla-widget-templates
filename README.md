@@ -399,8 +399,9 @@ test('widget displays correctly', async ({ page }) => {
 
 ### AWS Lambda Deployment
 
-The project deploys its one Lambda function (`main`) via **AWS CDK** (`cdk/` —
-`WidgetTemplatesStack`), not Serverless Framework:
+The project deploys its one Lambda function (`widget-templates-<stage>-serve`) via **AWS CDK**
+(`cdk/` — `WidgetTemplatesStack`, stack `widget-templates-<stage>-service`, role
+`widget-templates-<stage>-lambda-role`):
 
 ```bash
 # Deploy to staging
@@ -451,16 +452,10 @@ npx cdk deploy --context stage=staging --context region=us-west-1 --require-appr
 npx cdk diff --context stage=staging --context region=us-west-1
 ```
 
-### Blue/green cutover of the `main` Lambda
+### Cutting over from the previous deployment
 
-`main` is exposed only via an IAM-authorized Lambda Function URL (no SQS or other buffered
-trigger), so a same-name full-replace deploy has a real gap where that URL doesn't exist.
-Per the org's Lambda cutover policy, `cdk/stack.ts` supports deploying a second, distinctly
-named stack alongside the still-live original (`--context nameSuffix=-cutover`), so it can
-be verified before anyone is repointed to it and the original is deleted. See
-[`docs/production-cutover-runbook.md`](docs/production-cutover-runbook.md) for the full
-step-by-step process — this is required reading before cutting over `staging` or
-`production`, not just a nice-to-have.
+The new stack uses distinct names, so it can run next to the previous deployment until you
+remove the old one. See [`docs/production-cutover-runbook.md`](docs/production-cutover-runbook.md).
 
 ## ♿ Accessibility
 

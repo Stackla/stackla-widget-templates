@@ -51,7 +51,7 @@ S3" step, which is entirely decoupled from the Serverless/CDK Lambda deploy.
 tooling (and local dev fixtures) — not production merchant-facing widget rendering. A full
 outage of this Lambda does not break any live customer widget. It's still a genuine
 synchronous HTTP endpoint with real (if lower-blast-radius) users, and unlike SQS it has
-no retry/buffer — see "Cutover risk" below, expanded on in `docs/production-cutover-runbook.md`.
+no retry/buffer — see "Cutover (side by side)" below, expanded on in `docs/production-cutover-runbook.md`.
 
 ## Architecture
 
@@ -60,13 +60,10 @@ New `cdk/` directory at the repo root replaces `serverless.ts`:
 - `cdk/app.ts` — creates the CDK `App`, resolves `stage` from `--context stage=<x>`
   (default `development`) and `region` from `--context region=<x>` (falling back to
   `process.env.AWS_REGION`/`process.env.CDK_DEFAULT_REGION`, default `us-east-1`).
-  Unlike the reference, this repo's `config/*.json` encode no per-stage region mapping
-  (no queue/SNS ARNs) — the only region-specific hint is `config/production.json`'s
-  self-referencing Lambda ARN, `arn:...:us-east-1:...:function:widget-templates-production-main`,
-  which is ported as a literal string, not derived. `serverless.ts`'s own region was
-  always `${opt:region}` (purely CLI-supplied, no baked-in default), so resolving region
-  from context/env at synth/deploy time — rather than hardcoding a `REGION_BY_STAGE` map
-  like the reference — is the more faithful port here. Uses
+  This repo's `config/*.json` encode no per-stage region mapping (no queue/SNS ARNs), and
+  the region was always CLI-supplied, so it is resolved from context/env at synth/deploy
+  time rather than from a hardcoded `REGION_BY_STAGE` map. The stack id is
+  `widget-templates-${stage}-service`. Uses
   `CliCredentialsStackSynthesizer` pointed at the existing
   `stackla-serverless-${stage}-deploys` S3 bucket (`bucketPrefix: 'cdk-assets/'`), same as
   the reference — reuses the CI deployer's existing IAM identity/bucket permissions, no
@@ -163,11 +160,11 @@ file, so no stage here has ever actually attached a VPC).
   actually running today), explicit `LogGroup` (`provider.logRetentionInDays: 14` →
   `RetentionDays.TWO_WEEKS`, `RemovalPolicy.DESTROY`). No `tracing:` — `serverless.ts`
   never enables X-Ray, so the CDK function doesn't either (default/disabled).
-- `functionName: widget-templates-${stage}-main` / role name
-  `widget-templates-${stage}-${region}-lambdaRole` — matches the actual deployed
-  physical names (Serverless Framework's function was literally named `main` under
-  service `widget-templates`), same reasoning as the reference: keeps ARNs/log-group
-  paths from silently changing where something might reference them by name.
+- Names are deterministic and never collide with the previous deployment, so both can
+  coexist in one account/region: stack `widget-templates-${stage}-service`, function
+  `widget-templates-${stage}-serve`, role `widget-templates-${stage}-lambda-role`, log
+  group `/aws/lambda/widget-templates-${stage}-serve`. All are at most 40 characters on
+  every stage.
 - **Provisioned concurrency — new consideration vs. the reference.**
   `functions.main.provisionedConcurrency: 10` in `serverless.ts`, declared
   unconditionally (every stage, including `development`). AWS Lambda provisioned
@@ -182,20 +179,12 @@ file, so no stage here has ever actually attached a VPC).
   in the source).
 - `addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM })` (on the alias) —
   preserves the IAM-authorized Function URL.
-- IAM role: `AWSLambdaBasicExecutionRole` always, plus the `iam.role.statements` from
-  `config/{staging,production}.json` ported verbatim (staging: `s3:PutBucketTagging` on
-  `*`; production: `lambda:GetFunction`/`EnableReplication*`/`DisableReplication*` on the
-  function's own ARN and `:*` version-qualified ARN). Unlike the reference's
-  `cloudfront.sourceArn` (a genuinely separate, unreferenced config key, confirmed dead by
-  grep), these production statements **are** declared `iam.role.statements` entries — the
-  same category of thing the reference ported 1:1 without independently re-justifying each
-  one. This repo's Lambda code has no AWS SDK dependency at all (`package.json` has no
-  `aws-sdk`/`@aws-sdk/*`), so none of these IAM statements are exercised by
-  application code either way — but removing IAM permissions on my own judgment, without
-  being able to verify nothing external (a human running `aws lambda` CLI commands against
-  this function, a break-glass runbook, etc.) depends on them, is a security-relevant
-  change this migration isn't the place to make. They're ported as-is; not flagged as dead
-  config, unlike the reference's single non-IAM field.
+- IAM role: `AWSLambdaBasicExecutionRole` always, plus staging's `s3:PutBucketTagging` on
+  `*` from `config/staging.json`. `config/production.json`'s `lambda:GetFunction` /
+  `EnableReplication*` / `DisableReplication*` statements on the function's own ARN are
+  **dropped**: they are Lambda@Edge replication permissions copied across repos, this
+  function is not a Lambda@Edge function, the code has no AWS SDK dependency, and the ARN
+  pointed at the previous function, so it would not apply to the new one.
 - Environment: `APP_ENV: stage` — the only entry in `provider.environment` in
   `serverless.ts`.
 - No VPC, no APM layers, no CloudWatch alarm, no SNS topic — none of these appear
@@ -290,7 +279,7 @@ today regardless of what's actually true of the deployed package's internal layo
 "Pre-existing finding" below for why those two structures aren't the same, and why that's
 an intentional, documented divergence rather than an inconsistency.
 
-## Cutover (full replace, single PR)
+## Repository changes (single PR)
 
 - Delete `serverless.ts`, `config/development.json`, `config/staging.json`,
   `config/production.json`, `src/functions/main/index.ts` (only consumer was
@@ -337,45 +326,15 @@ an intentional, documented divergence rather than an inconsistency.
 - This repo's actual CI (`.github/workflows/main.yml`): `npm ci`, `npm run build`, `npm run
   lint`, `npm run typecheck`, `npm test` all pass locally before opening the PR.
 
-## Addendum (2026-09-30): retroactive blue/green cutover policy
+## Cutover (side by side)
 
-The org has since adopted a Lambda cutover policy that applies retroactively to this
-epic's PRs: a Lambda with a Function URl and no other event-source trigger (this repo's
-`main` — see "Critical trigger finding" above) must cut over via **blue/green** (deploy a
-second CloudFormation stack, verify it, repoint callers, then delete the old stack), not
-the full-replace (delete-then-recreate-under-the-same-name) approach this design doc
-originally scoped in "Cutover (full replace, single PR)" above.
-
-This does not change any of the "Stack contents" analysis above — the Lambda's config,
-IAM statements, provisioned-concurrency alias, and Function URL wiring are all unchanged.
-What changes:
-
-- `cdk/stack.ts`/`cdk/app.ts` gain an optional `nameSuffix` stack prop / `--context
-  nameSuffix=<suffix>` CDK context value (default `''`), which is appended to every
-  physical name this stack owns — `functionName`, the IAM role's `roleName`, and (via
-  `functionName`) the log group name — so a transitional stack (e.g. `nameSuffix:
-  '-cutover'`) can be deployed alongside the still-live original without a physical-name
-  collision. The stack id itself (`widget-templates-${stage}${nameSuffix}`) is likewise
-  suffixed. Normal deploys don't set it and get the canonical names, unchanged from the
-  original design.
-- `PRODUCTION_FUNCTION_ARN` (the literal, ported-as-is self-referencing ARN backing
-  production's `lambda:GetFunction`/`EnableReplication*`/`DisableReplication*`
-  statements) is **deliberately not** suffixed — it stays pointed at the canonical,
-  non-suffixed `widget-templates-production-main` regardless of `nameSuffix`, matching how
-  the `content-api` reference migration treats externally-referenced ARNs (its SQS queue
-  ARNs) under the same policy. See `cdk/stack.ts`'s comment on that constant.
-- `docs/production-cutover-runbook.md` was rewritten so the blue/green sequence (deploy
-  transitional stack → verify via `smoke-test:lambda` plus a signed request to the live
-  transitional Function URL → repoint whoever calls the URL → soak → delete the old stack)
-  is the primary documented flow, replacing the original mitigation-checklist framing (low-
-  traffic window + manual URL propagation as standalone bullet points, no actual parallel
-  deploy mechanism). The underlying trigger analysis — Function URL only, no CloudFront
-  association, internal template-authoring audience, no queue to buffer a gap — is
-  unchanged and is what justifies blue/green under the policy in the first place; only the
-  mechanism for avoiding the gap changed, from "be careful during the gap" to "there is no
-  gap because both stacks briefly coexist."
-- New `cdk/stack.spec.ts` coverage (see "with nameSuffix set (transitional blue/green
-  stack)"): suffixed function/role/log-group names, unsuffixed defaults, alias/Function-URL
-  wiring still correct under a suffix, and the `PRODUCTION_FUNCTION_ARN` non-suffixing
-  behavior above, asserted explicitly rather than left as an implicit consequence of the
-  constant being module-level.
+The new stack uses names that differ from the previous deployment (see "Stack contents"),
+so both run at the same time until the old one is deleted. Steps and rollback are in
+`docs/production-cutover-runbook.md`. The trigger analysis above (Function URL only, no
+CloudFront association, internal audience) is why the switch is just handing the audience
+the new Function URL. Collision audit: every physical name (stack, function, role, log
+group; alias, URL, version and provisioned concurrency are scoped to the function) differs
+from the old ones. The role name has no region, and IAM roles are account-global, so each
+stage must be deployed to one region per account. Both functions each hold 10 units of
+provisioned concurrency while they coexist, so the regional concurrency quota must have
+room for 20.

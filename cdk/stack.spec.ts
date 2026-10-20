@@ -3,7 +3,7 @@ import { Match, Template } from "aws-cdk-lib/assertions"
 import * as fs from "fs"
 import * as path from "path"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
-import { WidgetTemplatesStack } from "./stack"
+import { WidgetTemplatesStack, stackId } from "./stack"
 
 const distLambdaDir = path.resolve(__dirname, "../dist-lambda")
 const handlerDir = path.join(distLambdaDir, "src/functions/main")
@@ -17,12 +17,18 @@ afterAll(() => {
   fs.rmSync(distLambdaDir, { recursive: true, force: true })
 })
 
-function synthStack(stage: string, region = "us-west-1", nameSuffix = "") {
+const STAGES = ["development", "staging", "production"]
+const OLD_NAMES = (stage: string) => ({
+  stack: `widget-templates-${stage}`,
+  fn: `widget-templates-${stage}-main`,
+  role: `widget-templates-${stage}-us-west-1-lambdaRole`
+})
+
+function synthStack(stage: string, region = "us-west-1") {
   const app = new App()
-  const stack = new WidgetTemplatesStack(app, `test-${stage}${nameSuffix}`, {
+  const stack = new WidgetTemplatesStack(app, stackId(stage), {
     env: { account: "123456789012", region },
-    stage,
-    nameSuffix
+    stage
   })
   return Template.fromStack(stack)
 }
@@ -50,24 +56,45 @@ describe("WidgetTemplatesStack", () => {
     })
   })
 
-  it("names the function and log group to match the live Serverless deployment", () => {
-    const template = synthStack("staging")
+  it.each(STAGES)("names the stack, function, log group, and role deterministically in %s", stage => {
+    const template = synthStack(stage)
+
+    expect(stackId(stage)).toBe(`widget-templates-${stage}-service`)
 
     const props = getFunctionProperties(template)
-    expect(props.FunctionName).toBe("widget-templates-staging-main")
+    expect(props.FunctionName).toBe(`widget-templates-${stage}-serve`)
 
     template.hasResourceProperties("AWS::Logs::LogGroup", {
-      LogGroupName: "/aws/lambda/widget-templates-staging-main",
+      LogGroupName: `/aws/lambda/widget-templates-${stage}-serve`,
       RetentionInDays: 14
     })
+
+    const [, role] = Object.entries(template.findResources("AWS::IAM::Role"))[0]
+    expect(role.Properties.RoleName).toBe(`widget-templates-${stage}-lambda-role`)
+    expect(role.Properties.RoleName).toMatch(/-lambda-role$/)
   })
 
-  it("names the IAM role to match the live deployment (region-qualified)", () => {
-    const template = synthStack("staging", "us-west-1")
+  it.each(STAGES)("uses names that differ from the previous deployment in %s", stage => {
+    const template = synthStack(stage)
+    const old = OLD_NAMES(stage)
 
-    template.hasResourceProperties("AWS::IAM::Role", {
-      RoleName: "widget-templates-staging-us-west-1-lambdaRole"
-    })
+    expect(stackId(stage)).not.toBe(old.stack)
+    expect(getFunctionProperties(template).FunctionName).not.toBe(old.fn)
+    template.resourcePropertiesCountIs("AWS::IAM::Role", { RoleName: old.role }, 0)
+    template.resourcePropertiesCountIs("AWS::Logs::LogGroup", { LogGroupName: `/aws/lambda/${old.fn}` }, 0)
+  })
+
+  it.each(STAGES)("keeps every physical name within 64 characters in %s", stage => {
+    const template = synthStack(stage)
+
+    const names = [
+      stackId(stage),
+      getFunctionProperties(template).FunctionName,
+      Object.values(template.findResources("AWS::IAM::Role"))[0].Properties.RoleName
+    ]
+    for (const name of names) {
+      expect(name.length).toBeLessThanOrEqual(64)
+    }
   })
 
   it("sets APP_ENV to the stage and does not attach a VPC", () => {
@@ -110,28 +137,21 @@ describe("WidgetTemplatesStack", () => {
     })
   })
 
-  it("grants the replication-management lambda statements on the function's own ARN in production", () => {
+  it("grants no extra IAM statements in production", () => {
     const template = synthStack("production")
 
-    const selfArn = "arn:aws:lambda:us-east-1:953585160895:function:widget-templates-production-main"
-
-    template.hasResourceProperties("AWS::IAM::Policy", {
-      PolicyDocument: Match.objectLike({
-        Statement: Match.arrayWith([
-          Match.objectLike({ Effect: "Allow", Action: "lambda:GetFunction", Resource: selfArn }),
-          Match.objectLike({ Effect: "Allow", Action: "lambda:EnableReplication*", Resource: selfArn }),
-          Match.objectLike({ Effect: "Allow", Action: "lambda:EnableReplication*", Resource: `${selfArn}:*` }),
-          Match.objectLike({ Effect: "Allow", Action: "lambda:DisableReplication*", Resource: selfArn }),
-          Match.objectLike({ Effect: "Allow", Action: "lambda:DisableReplication*", Resource: `${selfArn}:*` })
-        ])
-      })
-    })
+    template.resourcePropertiesCountIs(
+      "AWS::IAM::Policy",
+      Match.objectLike({
+        PolicyDocument: Match.objectLike({
+          Statement: Match.arrayWith([Match.objectLike({ Action: Match.stringLikeRegexp("^s3:|^lambda:") })])
+        })
+      }),
+      0
+    )
   })
 
-  // Provisioned concurrency is declared unconditionally in serverless.ts (every stage,
-  // including development) and AWS Lambda can't apply it to $LATEST — Serverless
-  // Framework transparently publishes a version + alias to carry it. This must be
-  // replicated exactly or the setting is a silent no-op.
+  // Provisioned concurrency can't apply to $LATEST, so it must be carried by an alias.
   it.each(["development", "staging", "production"])(
     "publishes a 'live' alias with provisioned concurrency 10 in %s",
     stage => {
@@ -161,93 +181,4 @@ describe("WidgetTemplatesStack", () => {
       })
     }
   )
-
-  // Blue/green cutover support (docs/production-cutover-runbook.md): a transitional
-  // stack must deploy under distinct physical names so it can coexist with the
-  // still-live steady-state stack, but must otherwise behave identically — same alias
-  // name, same provisioned concurrency, same Function URL wiring, same IAM statements.
-  describe("with nameSuffix set (transitional blue/green stack)", () => {
-    it("suffixes the function name, role name, and log group name", () => {
-      const template = synthStack("staging", "us-west-1", "-cutover")
-
-      const props = getFunctionProperties(template)
-      expect(props.FunctionName).toBe("widget-templates-staging-cutover-main")
-
-      template.hasResourceProperties("AWS::IAM::Role", {
-        RoleName: "widget-templates-staging-cutover-us-west-1-lambdaRole"
-      })
-
-      template.hasResourceProperties("AWS::Logs::LogGroup", {
-        LogGroupName: "/aws/lambda/widget-templates-staging-cutover-main",
-        RetentionInDays: 14
-      })
-    })
-
-    it("defaults to no suffix (canonical names) when nameSuffix is omitted", () => {
-      const template = synthStack("staging")
-
-      const props = getFunctionProperties(template)
-      expect(props.FunctionName).toBe("widget-templates-staging-main")
-    })
-
-    it.each(["development", "staging", "production"])(
-      "still publishes a 'live' alias with provisioned concurrency 10 in %s",
-      stage => {
-        const template = synthStack(stage, "us-west-1", "-cutover")
-
-        template.hasResourceProperties("AWS::Lambda::Alias", {
-          Name: "live",
-          ProvisionedConcurrencyConfig: {
-            ProvisionedConcurrentExecutions: 10
-          }
-        })
-      }
-    )
-
-    it.each(["development", "staging", "production"])(
-      "still binds the IAM-authorized function URL to the 'live' alias (not $LATEST) in %s",
-      stage => {
-        const template = synthStack(stage, "us-west-1", "-cutover")
-
-        template.hasResourceProperties("AWS::Lambda::Url", {
-          AuthType: "AWS_IAM",
-          Qualifier: "live"
-        })
-      }
-    )
-
-    it("does not suffix the production self-referencing lambda ARN in its IAM statements", () => {
-      // PRODUCTION_FUNCTION_ARN is a literal, ported-as-is string (see cdk/stack.ts) —
-      // it must stay pointed at the canonical, non-suffixed production function
-      // regardless of nameSuffix, matching how the reference migration treats
-      // externally-referenced ARNs (e.g. queueArns) under a blue/green deploy.
-      const template = synthStack("production", "us-east-1", "-cutover")
-
-      const selfArn = "arn:aws:lambda:us-east-1:953585160895:function:widget-templates-production-main"
-
-      template.hasResourceProperties("AWS::IAM::Policy", {
-        PolicyDocument: Match.objectLike({
-          Statement: Match.arrayWith([
-            Match.objectLike({ Effect: "Allow", Action: "lambda:GetFunction", Resource: selfArn })
-          ])
-        })
-      })
-    })
-
-    it("still grants s3:PutBucketTagging on all resources in staging", () => {
-      const template = synthStack("staging", "us-west-1", "-cutover")
-
-      template.hasResourceProperties("AWS::IAM::Policy", {
-        PolicyDocument: Match.objectLike({
-          Statement: Match.arrayWith([
-            Match.objectLike({
-              Effect: "Allow",
-              Action: "s3:PutBucketTagging",
-              Resource: "*"
-            })
-          ])
-        })
-      })
-    })
-  })
 })
