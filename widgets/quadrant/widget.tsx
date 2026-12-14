@@ -5,7 +5,6 @@ declare const sdk: ISdk
 
 loadWidget(sdk, {
   features: {
-    preloadImages: false,
     hideBrokenImages: true,
     addNewTilesAutomatically: false,
     tileSizeSettings: {

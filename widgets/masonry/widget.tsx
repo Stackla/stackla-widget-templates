@@ -1,7 +1,6 @@
 import { ISdk, loadWidget } from "@stackla/widget-utils"
 import {
   applyRowsPerPageLimit,
-  handleAllTileImageRendered,
   handleTileImageError,
   registerRowsPerLoadCalculator,
   renderMasonryLayout
@@ -35,12 +34,8 @@ loadWidget(sdk, {
         applyRowsPerPageLimit(sdk)
       }
     ],
-    onTileBgImgRenderComplete: [
-      () => {
-        handleAllTileImageRendered(sdk)
-        setTimeout(() => handleAllTileImageRendered(sdk), 1000)
-      }
-    ],
+    // Core hides a tile whose <img> fails to load and fires this event with the tile as target;
+    // reflow the following rows so the gap closes.
     onTileBgImageError: [
       customEvent => {
         const tileWithError = customEvent.detail.data.target as HTMLElement

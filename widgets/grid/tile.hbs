@@ -4,8 +4,8 @@
       {{playVideo this "100%" "100%"}}
     </div>
   {{else}}
-    <div class="tile" data-background-image="{{image}}" aria-label="User generated content">
-      <img style="display: none;" src="{{image}}" alt="{{name}}" />
+    <div class="tile" aria-label="User generated content">
+      <img class="tile-img" src="{{image}}" alt="{{name}}" loading="lazy" />
       <div class="icon-section">
         <div class="top-section">
           {{#each attrs}}

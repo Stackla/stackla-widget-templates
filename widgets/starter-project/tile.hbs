@@ -1,6 +1,7 @@
 {{#ifequals media "image"}}
   {{#tile class="grid-item"}}
-  <div class="tile" data-background-image="{{image}}">
+  <div class="tile">
+    <img class="tile-img" src="{{image}}" alt="{{name}}" loading="lazy" />
     <div class="icon-section">
       <div class="top-section">
         {{#each attrs}}
